@@ -242,6 +242,7 @@ class Vast(clouds.Cloud):
             'secure_only': secure_only,
             'policy_config': policy_config,
             'create_instance_kwargs': create_instance_kwargs or {},
+            'docker_login_config': resources.docker_login_config,
         }
 
     def _get_feasible_launchable_resources(
