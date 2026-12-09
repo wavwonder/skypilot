@@ -201,6 +201,29 @@ def test_controller_process_reserves_flat_headroom(cpu_count, mem_size_gb,
             1 + controller_utils.POOL_JOBS_RESOURCES_RATIO)
 
 
+@mock.patch('sky.utils.common_utils.get_mem_size_gb', return_value=4.0)
+@mock.patch('sky.utils.common_utils.get_cpu_count', return_value=2)
+def test_standalone_controller_4gb_keeps_pooled_workers(cpu_count, mem_size_gb):
+    """A 4GB standalone controller must keep pooled workers instead of 0-pool
+    DisposableExecutor mode and skip server-only daemons."""
+    with mock.patch.dict(os.environ,
+                         {skylet_constants.OVERRIDE_CONSOLIDATION_MODE: 'true'}):
+        reserved_mb = controller_utils.compute_memory_reserved_for_controllers(
+            reserve_extra_for_pool=True)
+        c = config.compute_server_config(deploy=False,
+                                         quiet=True,
+                                         reserved_memory_mb=reserved_mb)
+        skipped = {
+            d.id for d in daemons.INTERNAL_REQUEST_DAEMONS if d.should_skip()
+        }
+    assert 4.0 - (reserved_mb / 1024) >= 2.0
+    assert c.long_worker_config.garanteed_parallelism >= 1
+    assert c.short_worker_config.garanteed_parallelism == 2
+    assert 'skypilot-volume-status-refresh-daemon' in skipped
+    assert 'expired-token-cleanup-daemon' in skipped
+    assert 'server-heartbeat-daemon' in skipped
+
+
 @mock.patch('sky.utils.common_utils.get_mem_size_gb', return_value=48)
 @mock.patch('sky.utils.common_utils.get_cpu_count', return_value=12)
 def test_no_controller_reservation_outside_consolidation(

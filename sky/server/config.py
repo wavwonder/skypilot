@@ -405,6 +405,13 @@ def _sizing_source(explicit: Optional[int], env_var: str) -> str:
 
 def _min_avail_mem_gb() -> float:
     """The memory SkyPilot tries not to use, to prevent OOM."""
+    if os.environ.get(constants.OVERRIDE_CONSOLIDATION_MODE) is not None:
+        # A standalone controller's local API server inherits
+        # OVERRIDE_CONSOLIDATION_MODE, which forces is_consolidation_mode() to
+        # True, even though its controller memory was already subtracted via
+        # reserved_memory_mb. Avoid double-counting the 4GB consolidation
+        # headroom here.
+        return server_constants.MIN_AVAIL_MEM_GB
     # pylint: disable=import-outside-toplevel
     import sky.jobs.utils as job_utils
     return (server_constants.MIN_AVAIL_MEM_GB_CONSOLIDATION_MODE

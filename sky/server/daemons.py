@@ -300,6 +300,11 @@ def _serve_status_refresh_event(pool: bool):
 
 def _should_skip_serve_status_refresh_event(pool: bool):
     """Check if the serve status refresh event should be skipped."""
+    if should_skip_in_controller_process():
+        # A controller process's local API server inherits
+        # OVERRIDE_CONSOLIDATION_MODE; skylet owns controllers on that cluster,
+        # not this local API server.
+        return True
     # pylint: disable=import-outside-toplevel
     from sky.serve import serve_utils
     return not serve_utils.is_consolidation_mode(pool=pool)
@@ -321,12 +326,14 @@ def should_skip_pool_status_refresh():
     return _should_skip_serve_status_refresh_event(pool=True)
 
 
+def should_skip_in_controller_process() -> bool:
+    """Skip background daemons unneeded on a controller's local API server."""
+    return os.environ.get(constants.OVERRIDE_CONSOLIDATION_MODE) is not None
+
+
 def should_skip_server_heartbeat():
     """Skip server heartbeat when running as a controller."""
-    if os.environ.get(constants.OVERRIDE_CONSOLIDATION_MODE) is not None:
-        # We are running as a controller.
-        return True
-    return False
+    return should_skip_in_controller_process()
 
 
 def expired_token_cleanup_event():
@@ -511,6 +518,8 @@ def should_skip_launch_metrics() -> bool:
       together (see ``_set_metrics_env_var``); this guards the hand-rolled
       setups that export the enable flag on its own.
     """
+    if should_skip_in_controller_process():
+        return True
     if not metrics_lib.METRICS_ENABLED:
         return True
     if not os.environ.get('PROMETHEUS_MULTIPROC_DIR'):
@@ -565,7 +574,8 @@ INTERNAL_REQUEST_DAEMONS = [
     InternalRequestDaemon(
         id='skypilot-volume-status-refresh-daemon',
         name=request_names.RequestName.REQUEST_DAEMON_VOLUME_REFRESH,
-        event_fn=refresh_volume_status_event),
+        event_fn=refresh_volume_status_event,
+        should_skip=should_skip_in_controller_process),
     InternalRequestDaemon(
         id='sky-serve-status-refresh-daemon',
         name=request_names.RequestName.REQUEST_DAEMON_SKY_SERVE_STATUS_REFRESH,
@@ -584,7 +594,8 @@ INTERNAL_REQUEST_DAEMONS = [
     InternalRequestDaemon(
         id='expired-token-cleanup-daemon',
         name=request_names.RequestName.REQUEST_DAEMON_EXPIRED_TOKEN_CLEANUP,
-        event_fn=expired_token_cleanup_event),
+        event_fn=expired_token_cleanup_event,
+        should_skip=should_skip_in_controller_process),
     InternalRequestDaemon(
         id='launch-metrics-daemon',
         name=request_names.RequestName.REQUEST_DAEMON_LAUNCH_METRICS,

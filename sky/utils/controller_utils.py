@@ -1529,6 +1529,9 @@ def _consolidation_worker_reserved_mb(reserve_extra_for_pool: bool) -> float:
     return headroom + controllers_reserved
 
 
+_STANDALONE_CONTROLLER_MAX_RESERVE_FRACTION = 0.35
+
+
 def compute_memory_reserved_for_controllers(
         reserve_extra_for_pool: bool) -> float:
     """Memory (MB) to withhold from API server worker sizing.
@@ -1541,10 +1544,17 @@ def compute_memory_reserved_for_controllers(
     mode, where the controllers run on their own cluster.
     """
     if os.environ.get(constants.OVERRIDE_CONSOLIDATION_MODE) is not None:
-        # A local API server started from a controller process, which inherits
-        # its env. _get_parallelism() sizes that machine assuming only the flat
-        # headroom was withheld, so withhold exactly that.
-        return _controller_headroom_mb(reserve_extra_for_pool)
+        # A local API server started from a standalone controller process
+        # inherits its env. On large hosts, withhold the flat controller
+        # headroom; on small controller VMs (e.g. 4GB), cap the controller
+        # share so the API server retains at least MIN_AVAIL_MEM_GB instead of
+        # falling into per-request DisposableExecutor spawning.
+        total_memory_mb = common_utils.get_mem_size_gb() * 1024
+        headroom_mb = _controller_headroom_mb(reserve_extra_for_pool)
+        return min(
+            headroom_mb,
+            max(0.0,
+                total_memory_mb * _STANDALONE_CONTROLLER_MAX_RESERVE_FRACTION))
     if not env_options.Options.MEMORY_AWARE_WORKER_SIZING.get():
         return 0.0
     # Either kind of consolidation puts controller processes in the API
