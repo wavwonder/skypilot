@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shlex
@@ -647,6 +648,57 @@ _SHARED_RAY_PORT_FLAGS = (
     '--metrics-export-port=$SKYPILOT_RAY_METRICS_EXPORT_PORT}')
 
 
+def _ray_startup_concurrency_cmd(
+        custom_ray_options: Optional[Dict[str, Any]]) -> Tuple[str, str]:
+    """Returns (shell_setup_cmd, env_assignment) for Ray startup concurrency.
+
+    Sizes RAY_worker_maximum_startup_concurrency from the container's CPU
+    allocation instead of host ``nproc --all`` (which reports host cores on
+    cgroup v2 containers such as RunPod).
+    """
+    if custom_ray_options and 'num-cpus' in custom_ray_options:
+        raw_num_cpus = custom_ray_options['num-cpus']
+        if raw_num_cpus is not None:
+            if isinstance(raw_num_cpus, bool):
+                raise ValueError(
+                    f'Invalid custom_ray_options num-cpus: {raw_num_cpus!r}')
+            try:
+                num_cpus_val = float(raw_num_cpus)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f'Invalid custom_ray_options num-cpus: {raw_num_cpus!r}'
+                ) from exc
+            if not math.isfinite(num_cpus_val) or num_cpus_val <= 0:
+                raise ValueError(
+                    f'Invalid custom_ray_options num-cpus: {raw_num_cpus!r}')
+            num_cpus = max(1, math.ceil(num_cpus_val))
+            return ('', f'RAY_worker_maximum_startup_concurrency={3 * num_cpus}')
+    # Keep single-line (no newlines) so rendered cluster YAML block scalars stay
+    # valid. Supports both cgroup v2 (cpu.max) and v1 (cpu.cfs_quota_us).
+    setup = (
+        'SKY_RAY_CPUS=$(nproc --all); '
+        'if [ -r /sys/fs/cgroup/cpu.max ]; then '
+        'read -r _q _p < /sys/fs/cgroup/cpu.max; '
+        'if [ "${_q:-0}" -gt 0 ] 2>/dev/null && '
+        '[ "${_p:-0}" -gt 0 ] 2>/dev/null; then '
+        '_c=$(( (_q + _p - 1) / _p )); '
+        '[ "$_c" -ge 1 ] && [ "$_c" -lt "$SKY_RAY_CPUS" ] && '
+        'SKY_RAY_CPUS=$_c; '
+        'fi; '
+        'elif [ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ] && '
+        '[ -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]; then '
+        '_q=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us); '
+        '_p=$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us); '
+        'if [ "${_q:-0}" -gt 0 ] 2>/dev/null && '
+        '[ "${_p:-0}" -gt 0 ] 2>/dev/null; then '
+        '_c=$(( (_q + _p - 1) / _p )); '
+        '[ "$_c" -ge 1 ] && [ "$_c" -lt "$SKY_RAY_CPUS" ] && '
+        'SKY_RAY_CPUS=$_c; '
+        'fi; '
+        'fi; ')
+    return setup, 'RAY_worker_maximum_startup_concurrency=$(( 3 * SKY_RAY_CPUS ))'
+
+
 def ray_head_start_command(custom_resource: Optional[str],
                            custom_ray_options: Optional[Dict[str, Any]]) -> str:
     """Returns the command to start Ray on the head node."""
@@ -671,9 +723,11 @@ def ray_head_start_command(custom_resource: Optional[str],
         for key, value in custom_ray_options.items():
             ray_options += f' --{key}={value}'
 
+    concurrency_setup, concurrency_env = _ray_startup_concurrency_cmd(
+        custom_ray_options)
     cmd = (
-        _host_network_probe_cmd('head') + f'{constants.SKY_RAY_CMD} stop; '
-        'RAY_SCHEDULER_EVENTS=0 RAY_DEDUP_LOGS=0 '
+        _host_network_probe_cmd('head') + f'{constants.SKY_RAY_CMD} stop; ' +
+        concurrency_setup + 'RAY_SCHEDULER_EVENTS=0 RAY_DEDUP_LOGS=0 '
         # worker_maximum_startup_concurrency controls the maximum number of
         # workers that can be started concurrently. However, it also controls
         # this warning message:
@@ -688,7 +742,7 @@ def ray_head_start_command(custom_resource: Optional[str],
         # resulting in a worker count of 8x CPUs or more. Increase the
         # worker_maximum_startup_concurrency to 3x CPUs so that we will only see
         # the warning when the worker count is >12x CPUs.
-        'RAY_worker_maximum_startup_concurrency=$(( 3 * $(nproc --all) )) '
+        f'{concurrency_env} '
         f'{constants.SKY_RAY_CMD} start --head {ray_options} || exit 1;' +
         RAY_PRLIMIT + DUMP_RAY_PORTS + RAY_HEAD_WAIT_INITIALIZED_COMMAND)
     return cmd

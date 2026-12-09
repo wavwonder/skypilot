@@ -14,6 +14,7 @@ import base64
 import gzip
 import re
 import socket
+import subprocess
 
 import pytest
 
@@ -162,6 +163,117 @@ class TestRayStartCommands:
             constants.SKY_REMOTE_RAY_PORT_DICT_STR)
         assert 'os.environ.get("SKYPILOT_RAY_DASHBOARD_PORT"' in (
             constants.SKY_REMOTE_RAY_PORT_DICT_STR)
+
+    def test_head_uses_custom_num_cpus_for_startup_concurrency(self):
+        cmd = instance_setup.ray_head_start_command(
+            custom_resource=None, custom_ray_options={'num-cpus': '2'})
+        assert 'RAY_worker_maximum_startup_concurrency=6 ' in cmd
+        assert '--num-cpus=2' in cmd
+        assert 'nproc --all' not in cmd
+
+    def test_head_cgroup_startup_concurrency_fallback_is_single_line(self):
+        setup, env = instance_setup._ray_startup_concurrency_cmd(None)
+        cmd = instance_setup.ray_head_start_command(custom_resource=None,
+                                                    custom_ray_options=None)
+        assert '\n' not in setup
+        assert '\n' not in env
+        assert '/sys/fs/cgroup/cpu.max' in cmd
+        assert 'RAY_worker_maximum_startup_concurrency=$(( 3 * SKY_RAY_CPUS ))' in cmd
+
+    @pytest.mark.parametrize('raw_num_cpus,expected_concurrency', [
+        ('2.5', 9),
+        (2.5, 9),
+        ('0.5', 3),
+        (4, 12),
+    ])
+    def test_head_uses_float_custom_num_cpus_for_startup_concurrency(
+            self, raw_num_cpus, expected_concurrency):
+        setup, env = instance_setup._ray_startup_concurrency_cmd(
+            {'num-cpus': raw_num_cpus})
+        assert setup == ''
+        assert env == (
+            f'RAY_worker_maximum_startup_concurrency={expected_concurrency}')
+
+    @pytest.mark.parametrize('bad_num_cpus', [
+        '0',
+        0,
+        '-2',
+        'bad',
+        'nan',
+        'inf',
+        True,
+    ])
+    def test_head_invalid_custom_num_cpus_raises(self, bad_num_cpus):
+        with pytest.raises(ValueError, match='Invalid custom_ray_options'):
+            instance_setup._ray_startup_concurrency_cmd(
+                {'num-cpus': bad_num_cpus})
+
+    def test_head_none_custom_num_cpus_falls_back_to_cgroup(self):
+        setup, env = instance_setup._ray_startup_concurrency_cmd(
+            {'num-cpus': None})
+        assert '/sys/fs/cgroup/cpu.max' in setup
+        assert env == (
+            'RAY_worker_maximum_startup_concurrency=$(( 3 * SKY_RAY_CPUS ))')
+
+    @pytest.mark.parametrize('cpu_max_content,expected_concurrency', [
+        ('max 100000\n', '24'),
+        ('0 100000\n', '24'),
+        ('-1 100000\n', '24'),
+        ('', '24'),
+        ('notanumber 100000\n', '24'),
+        ('200000 0\n', '24'),
+        ('200000 100000\n', '6'),
+        ('50000 100000\n', '3'),
+        ('1600000 100000\n', '24'),
+    ])
+    def test_cgroup_v2_startup_concurrency_shell_handles_edge_cases(
+            self, tmp_path, cpu_max_content, expected_concurrency):
+        setup, env = instance_setup._ray_startup_concurrency_cmd(None)
+        cpu_max = tmp_path / 'cpu.max'
+        cpu_max.write_text(cpu_max_content, encoding='utf-8')
+        missing = tmp_path / 'missing'
+        patched_setup = (setup.replace('/sys/fs/cgroup/cpu.max', str(cpu_max))
+                         .replace('/sys/fs/cgroup/cpu/cpu.cfs_quota_us',
+                                  str(missing))
+                         .replace('/sys/fs/cgroup/cpu/cpu.cfs_period_us',
+                                  str(missing)))
+        script = (
+            'nproc() { echo 8; }; ' + patched_setup + env +
+            ' sh -c \'printf "%s" "$RAY_worker_maximum_startup_concurrency"\'')
+        proc = subprocess.run(['/bin/sh', '-c', script],
+                              capture_output=True,
+                              text=True,
+                              check=True)
+        assert proc.stderr == ''
+        assert proc.stdout == expected_concurrency
+
+    @pytest.mark.parametrize('quota,period,expected_concurrency', [
+        ('-1\n', '100000\n', '24'),
+        ('bad\n', '100000\n', '24'),
+        ('200000\n', '100000\n', '6'),
+    ])
+    def test_cgroup_v1_startup_concurrency_shell_handles_edge_cases(
+            self, tmp_path, quota, period, expected_concurrency):
+        setup, env = instance_setup._ray_startup_concurrency_cmd(None)
+        quota_file = tmp_path / 'cpu.cfs_quota_us'
+        period_file = tmp_path / 'cpu.cfs_period_us'
+        quota_file.write_text(quota, encoding='utf-8')
+        period_file.write_text(period, encoding='utf-8')
+        missing = tmp_path / 'missing'
+        patched_setup = (setup.replace('/sys/fs/cgroup/cpu.max', str(missing))
+                         .replace('/sys/fs/cgroup/cpu/cpu.cfs_quota_us',
+                                  str(quota_file))
+                         .replace('/sys/fs/cgroup/cpu/cpu.cfs_period_us',
+                                  str(period_file)))
+        script = (
+            'nproc() { echo 8; }; ' + patched_setup + env +
+            ' sh -c \'printf "%s" "$RAY_worker_maximum_startup_concurrency"\'')
+        proc = subprocess.run(['/bin/sh', '-c', script],
+                              capture_output=True,
+                              text=True,
+                              check=True)
+        assert proc.stderr == ''
+        assert proc.stdout == expected_concurrency
 
 
 class TestSshdPortPropagation:
