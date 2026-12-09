@@ -66,7 +66,7 @@ def select(
     }
     query.update(vast.resource_query(cpus, memory))
     if region is not None:
-        query.update(vast.region_query(region[-2:]))
+        query.update(vast.region_query(region))
     query.update(
         vast.policy_query(
             preemptible=use_spot,
@@ -103,7 +103,7 @@ def select(
         cores = float(offer['cpu_cores_effective'])
         ram = int(offer['cpu_ram'])
         accelerator = re.sub(r'\s', '', gpu)
-        gpu_memory = offer.get('gpu_ram', 0)
+        gpu_memory = offer.get('gpu_ram') or 0
         total = float(offer['dph_total'])
         spot_price = vast.offer_hourly_price(offer, preemptible=True)
         hosting_type = (1 if offer.get('datacenter') else int(

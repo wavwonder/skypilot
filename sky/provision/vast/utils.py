@@ -120,7 +120,7 @@ def launch(name: str,
     gpu_name = instance_type.split('-')[1].replace('_', ' ')
     num_gpus = int(instance_type.split('-')[0].replace('x', ''))
 
-    query = vast.region_query(region[-2:])
+    query = vast.region_query(region)
     query.update({
         'disk_space': {
             'gte': disk_size
@@ -303,7 +303,12 @@ def stop(instance_id: str) -> None:
 
 def remove(instance_id: str) -> None:
     """Terminates the given instance."""
-    vast.vast().destroy_instance(id=instance_id)
+    result = vast.vast().destroy_instance(id=instance_id)
+    if result is not None and not (
+            isinstance(result, dict) and result.get('success') is True and
+            not result.get('error')):
+        raise RuntimeError(
+            f'Vast failed to destroy instance {instance_id}: {result}')
 
 
 def get_ssh_ports(cluster_name: str) -> List[int]:

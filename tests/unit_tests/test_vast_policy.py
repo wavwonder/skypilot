@@ -1,7 +1,12 @@
+import json
 import logging
+import sys
+import types
+from typing import Any, Optional
 from unittest import mock
 
 import jsonschema
+import pandas as pd
 import pytest
 
 from sky import skypilot_config
@@ -280,6 +285,7 @@ def test_launch_uses_structured_query_policies_bid_multiplier_and_logs(
                             }}),
           mock.patch.object(skypilot_config, '_global_config_context',
                             skypilot_config.ConfigContext()),
+          mock.patch.object(logging.getLogger('sky'), 'propagate', True),
           caplog.at_level(logging.INFO)):
         contract_id = vast_utils.launch(
             name='cluster-head',
@@ -416,3 +422,350 @@ def test_vast_cloud_make_deploy_variables_includes_spot_cpus_and_policy(
         'bid_multiplier': 1.2,
     }
 
+
+@pytest.mark.parametrize('region,expected_code', [
+    ('Romania, RO, EU', 'RO'),
+    (', CA, NA', 'CA'),
+    ('Brazil, BR, LC', 'BR'),
+    ('Austin, TX, US', 'US'),
+    ('TX, US', 'US'),
+    ('CA, US', 'US'),
+    (', US', 'US'),
+    ('US', 'US'),
+    ('EU', 'EU'),
+    ('us', 'US'),
+    (None, ''),
+    ('', ''),
+    ('   ', ''),
+    ('invalid', ''),
+    ('United States', ''),
+    ('123', ''),
+    ('foo, bar', ''),
+])
+def test_vast_extract_region_code(region: Optional[str],
+                                  expected_code: str) -> None:
+    assert vast_adaptor.extract_region_code(region) == expected_code
+
+
+def _fake_vastai_modules(preprocess_mock: mock.MagicMock,
+                         parse_mock: mock.MagicMock,
+                         offers_fields: Optional[set] = None) -> dict:
+    fake_vastai = types.ModuleType('vastai')
+    fake_api = types.ModuleType('vastai.api')
+    fake_query = types.ModuleType('vastai.api.query')
+    fake_utils = types.ModuleType('vastai.utils')
+    setattr(fake_utils, 'preprocess_search_query', preprocess_mock)
+    setattr(fake_query, 'parse_query', parse_mock)
+    setattr(fake_query, 'offers_fields',
+            {'geolocation'} if offers_fields is None else offers_fields)
+    setattr(fake_api, 'query', fake_query)
+    setattr(fake_vastai, 'api', fake_api)
+    setattr(fake_vastai, 'utils', fake_utils)
+    return {
+        'vastai': fake_vastai,
+        'vastai.api': fake_api,
+        'vastai.api.query': fake_query,
+        'vastai.utils': fake_utils,
+    }
+
+
+@pytest.mark.parametrize('region,expected_code,expected_query', [
+    ('Romania, RO, EU', 'RO', {
+        'geolocation': {
+            'eq': 'RO'
+        }
+    }),
+    (', CA, NA', 'CA', {
+        'geolocation': {
+            'eq': 'CA'
+        }
+    }),
+    ('Brazil, BR, LC', 'BR', {
+        'geolocation': {
+            'eq': 'BR'
+        }
+    }),
+    ('Austin, TX, US', 'US', {
+        'geolocation': {
+            'eq': 'US'
+        }
+    }),
+    ('TX, US', 'US', {
+        'geolocation': {
+            'eq': 'US'
+        }
+    }),
+    ('CA, US', 'US', {
+        'geolocation': {
+            'eq': 'US'
+        }
+    }),
+    ('US', 'US', {
+        'geolocation': {
+            'eq': 'US'
+        }
+    }),
+    ('EU', 'EU', None),
+])
+def test_vast_region_query_extracts_country_from_catalog_region(
+        region: str, expected_code: str, expected_query: Any, capsys) -> None:
+    try:
+        import vastai.api.query  # type: ignore[import-not-found]  # pylint: disable=import-outside-toplevel,unused-import
+        import vastai.utils  # type: ignore[import-not-found]  # pylint: disable=import-outside-toplevel,unused-import
+        has_real_vastai = True
+    except ImportError:
+        has_real_vastai = False
+
+    if has_real_vastai:
+        with mock.patch.object(vast_adaptor, '_vast_sdk', mock.MagicMock()):
+            query = vast_adaptor.region_query(region)
+        assert capsys.readouterr().err == ''
+        if expected_query is not None:
+            assert query == expected_query
+        else:
+            assert 'RO' in query['geolocation']['in']
+            assert 'SE' in query['geolocation']['in']
+        return
+
+    parsed = expected_query or {'geolocation': {'in': ['RO', 'SE']}}
+    preprocess_mock = mock.MagicMock(
+        return_value=(True, False, f'geolocation = {expected_code}'))
+    parse_mock = mock.MagicMock(return_value=parsed)
+    fake_fields = {'geolocation'}
+    with (mock.patch.object(vast_adaptor, '_vast_sdk', mock.MagicMock()),
+          mock.patch.dict(
+              sys.modules,
+              _fake_vastai_modules(preprocess_mock,
+                                   parse_mock,
+                                   offers_fields=fake_fields))):
+        query = vast_adaptor.region_query(region)
+    assert query == parsed
+    preprocess_mock.assert_called_once_with(
+        f'georegion=true geolocation={expected_code}')
+    parse_mock.assert_called_once_with(f'geolocation = {expected_code}',
+                                       fields=fake_fields)
+
+
+@pytest.mark.parametrize('region,expected_code', [
+    ('Romania, RO, EU', 'RO'),
+    ('Austin, TX, US', 'US'),
+    ('TX, US', 'US'),
+    ('CA, US', 'US'),
+])
+def test_vast_region_query_without_vastai_sdk(region: str,
+                                              expected_code: str) -> None:
+    expected_parsed = {'geolocation': {'eq': expected_code}}
+    preprocess_mock = mock.MagicMock(
+        return_value=(True, False, f'geolocation = {expected_code}'))
+    parse_mock = mock.MagicMock(return_value=expected_parsed)
+    fake_fields = {'geolocation'}
+    modules = _fake_vastai_modules(preprocess_mock,
+                                   parse_mock,
+                                   offers_fields=fake_fields)
+    modules['vastai_sdk'] = None
+    with (mock.patch.object(vast_adaptor, '_vast_sdk', mock.MagicMock()),
+          mock.patch.dict(sys.modules, modules)):
+        query = vast_adaptor.region_query(region)
+    assert query == expected_parsed
+    preprocess_mock.assert_called_once_with(
+        f'georegion=true geolocation={expected_code}')
+    parse_mock.assert_called_once_with(f'geolocation = {expected_code}',
+                                       fields=fake_fields)
+
+
+@pytest.mark.parametrize('invalid_region', [None, '', '   ', 'invalid', '123'])
+def test_vast_region_query_returns_empty_for_invalid_region(
+        invalid_region: Optional[str]) -> None:
+    preprocess_mock = mock.MagicMock()
+    parse_mock = mock.MagicMock()
+    with (mock.patch.object(vast_adaptor, '_vast_sdk', mock.MagicMock()),
+          mock.patch.dict(sys.modules,
+                          _fake_vastai_modules(preprocess_mock, parse_mock))):
+        assert vast_adaptor.region_query(invalid_region) == {}
+
+    preprocess_mock.assert_not_called()
+    parse_mock.assert_not_called()
+
+
+def test_vast_region_forwarded_unmodified_to_region_query(tmp_path) -> None:
+    offers = [_sample_offers()[0]]
+    sdk = mock.MagicMock()
+    sdk.client.api_key = 'vast-secret'
+    sdk.search_offers.return_value = offers
+    sdk.create_instance.return_value = {'success': True, 'new_contract': 111}
+    live_csv = tmp_path / 'live-vms.csv'
+
+    with (mock.patch.object(vast_live.vast, 'vast', return_value=sdk),
+          mock.patch.object(vast_live.vast,
+                            'region_query',
+                            return_value={'geolocation': {
+                                'eq': 'RO'
+                            }}) as live_region_query,
+          mock.patch.object(vast_live, '_path', return_value=live_csv)):
+        vast_live.select(
+            cpus='8+',
+            memory='16+',
+            disk_size=40,
+            use_spot=False,
+            region='Romania, RO, EU',
+        )
+    live_region_query.assert_called_once_with('Romania, RO, EU')
+
+    with (mock.patch.object(vast_utils.vast, 'vast', return_value=sdk),
+          mock.patch.object(vast_utils.vast,
+                            'region_query',
+                            return_value={'geolocation': {
+                                'eq': 'RO'
+                            }}) as launch_region_query,
+          mock.patch.object(skypilot_config, '_global_config_context',
+                            skypilot_config.ConfigContext())):
+        vast_utils.launch(
+            name='c-head',
+            instance_type='1x-RTX_4090-16-32768',
+            region='Romania, RO, EU',
+            disk_size=50,
+            image_name='vastai/base:0.0.2',
+            ports=None,
+            preemptible=False,
+            secure_only=False,
+        )
+    launch_region_query.assert_called_once_with('Romania, RO, EU')
+
+
+def test_vast_live_select_handles_none_gpu_ram(tmp_path) -> None:
+    offer = _sample_offers()[0]
+    offer['gpu_ram'] = None
+    sdk = mock.MagicMock()
+    sdk.search_offers.return_value = [offer]
+    live_csv = tmp_path / 'live-vms.csv'
+
+    with (mock.patch.object(vast_live.vast, 'vast', return_value=sdk),
+          mock.patch.object(vast_live.vast, 'region_query', return_value={}),
+          mock.patch.object(vast_live, '_path', return_value=live_csv)):
+        selected = vast_live.select(
+            cpus='8+',
+            memory='16+',
+            disk_size=40,
+            use_spot=False,
+            region='US',
+        )
+
+    assert selected == '1x-RTX_4090-16.0-32768'
+    df = pd.read_csv(live_csv)
+    gpu_info = json.loads(df['GpuInfo'].iloc[0])
+    assert gpu_info['TotalGpuMemoryInMiB'] == 0
+    assert gpu_info['Gpus'][0]['MemoryInfo']['SizeInMiB'] == 0
+
+
+@pytest.mark.parametrize('failure_response', [
+    {
+        'success': False,
+        'msg': 'auth error'
+    },
+    {
+        'error': 'instance not found'
+    },
+    {
+        'success': True,
+        'error': 'partial failure'
+    },
+    {
+        'msg': 'missing success key'
+    },
+    False,
+    'error',
+    500,
+])
+def test_vast_remove_raises_when_destroy_returns_failure(
+        failure_response) -> None:
+    sdk = mock.MagicMock()
+    sdk.destroy_instance.return_value = failure_response
+    with mock.patch.object(vast_utils.vast, 'vast', return_value=sdk):
+        with pytest.raises(RuntimeError, match='Failed|Vast failed'):
+            vast_utils.remove('12345')
+
+
+@pytest.mark.parametrize('ok_response', [{'success': True}, None])
+def test_vast_remove_succeeds_on_ok_or_none_response(ok_response) -> None:
+    sdk = mock.MagicMock()
+    sdk.destroy_instance.return_value = ok_response
+    with mock.patch.object(vast_utils.vast, 'vast', return_value=sdk):
+        vast_utils.remove('12345')
+
+
+@pytest.mark.parametrize('region,expected_geo', [
+    ('Romania, RO, EU', {
+        'eq': 'RO'
+    }),
+    ('US', {
+        'eq': 'US'
+    }),
+    ('Austin, TX, US', {
+        'eq': 'US'
+    }),
+    ('EU', None),
+])
+def test_vast_select_and_launch_real_region_query_preserves_policy(
+        region: str, expected_geo: Any, tmp_path, capsys) -> None:
+    try:
+        import vastai.api.query  # type: ignore[import-not-found]  # pylint: disable=import-outside-toplevel,unused-import
+        import vastai.utils  # type: ignore[import-not-found]  # pylint: disable=import-outside-toplevel,unused-import
+    except ImportError:
+        pytest.skip('vastai package not installed')
+
+    offers = [_sample_offers()[0]]
+    sdk = mock.MagicMock()
+    sdk.client.api_key = 'vast-secret'
+    sdk.search_offers.return_value = offers
+    sdk.create_instance.return_value = {'success': True, 'new_contract': 222}
+    live_csv = tmp_path / 'live-vms.csv'
+    policy = {
+        'min_cuda_version': 12.0,
+        'min_reliability': 0.99,
+        'order_by': 'reliability',
+    }
+
+    with (mock.patch.object(vast_adaptor, '_vast_sdk', sdk),
+          mock.patch.object(vast_live, '_path', return_value=live_csv),
+          mock.patch.object(skypilot_config, '_global_config_context',
+                            skypilot_config.ConfigContext())):
+        selected = vast_live.select(
+            cpus='8+',
+            memory='16+',
+            disk_size=40,
+            use_spot=False,
+            region=region,
+            override_configs={'vast': policy},
+        )
+        assert selected == '1x-RTX_4090-16.0-32768'
+        select_kwargs = sdk.search_offers.call_args.kwargs
+        assert select_kwargs['order'] == 'reliability-'
+        assert select_kwargs['query']['cuda_max_good'] == {'gte': 12.0}
+        assert select_kwargs['query']['reliability'] == {'gte': 0.99}
+        if expected_geo is not None:
+            assert select_kwargs['query']['geolocation'] == expected_geo
+        else:
+            assert 'RO' in select_kwargs['query']['geolocation']['in']
+
+        contract_id = vast_utils.launch(
+            name='c-head',
+            instance_type='1x-RTX_4090-16-32768',
+            region=region,
+            disk_size=50,
+            image_name='vastai/base:0.0.2',
+            ports=None,
+            preemptible=False,
+            secure_only=False,
+            policy_config=policy,
+        )
+        assert contract_id == '222'
+        launch_kwargs = sdk.search_offers.call_args.kwargs
+        assert launch_kwargs['order'] == 'reliability-'
+        assert launch_kwargs['query']['cuda_max_good'] == {'gte': 12.0}
+        assert launch_kwargs['query']['reliability'] == {'gte': 0.99}
+        if expected_geo is not None:
+            assert launch_kwargs['query']['geolocation'] == expected_geo
+        else:
+            assert 'RO' in launch_kwargs['query']['geolocation']['in']
+
+    assert capsys.readouterr().err == ''

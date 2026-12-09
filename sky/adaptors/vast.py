@@ -316,12 +316,50 @@ def vast():
     return _vast_sdk
 
 
+_VAST_CONTINENT_CODES = frozenset({
+    'AF',
+    'AN',
+    'AS',
+    'EU',
+    'LC',
+    'NA',
+    'OC',
+    'SA',
+})
+
+
+def _is_alpha2(token: str) -> bool:
+    return len(token) == 2 and token.isascii() and token.isalpha()
+
+
+def extract_region_code(region: Optional[str]) -> str:
+    """Extracts the country or continent code from a Vast catalog region.
+
+    Vast catalog regions are formatted as ``'<location>, <COUNTRY>, <CONTINENT>'``
+    (e.g. ``'Romania, RO, EU'`` or ``', CA, NA'``) or ``'<location>, <COUNTRY>'``
+    (e.g. ``'TX, US'`` or ``'Austin, TX, US'``).
+    """
+    if not region:
+        return ''
+    parts = [p.strip() for p in region.split(',')]
+    if (len(parts) >= 3 and parts[-1].upper() in _VAST_CONTINENT_CODES and
+            _is_alpha2(parts[-2])):
+        return parts[-2].upper()
+    last = parts[-1] if parts else ''
+    if _is_alpha2(last):
+        return last.upper()
+    return ''
+
+
 @import_package
-def region_query(region: str) -> Dict[str, Any]:
+def region_query(region: Optional[str]) -> Dict[str, Any]:
     """Expand a catalog region with the SDK's geographic query helpers."""
     # pylint: disable=import-outside-toplevel
-    from vastai.api.query import parse_query
+    from vastai.api.query import offers_fields, parse_query
     from vastai.utils import preprocess_search_query
+    code = extract_region_code(region)
+    if not code:
+        return {}
     _, _, query = preprocess_search_query(
-        f'georegion=true geolocation={region}')
-    return parse_query(query)
+        f'georegion=true geolocation={code}')
+    return parse_query(query, fields=offers_fields)
